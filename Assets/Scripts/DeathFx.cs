@@ -33,7 +33,7 @@ public static class DeathFx
         List<Renderer> body = CollectBodyRenderers(player);
         var block = new MaterialPropertyBlock();
         float t = 0f;
-        while (t < FlashSeconds && player != null)
+        while (t < FlashSeconds && player != null && player.IsEliminated.Value)
         {
             // Strobe speeds up as the explosion approaches.
             float rate = Mathf.Lerp(6f, 22f, t / FlashSeconds);
@@ -47,6 +47,15 @@ public static class DeathFx
             yield return null;
         }
         if (player == null) yield break;
+
+        // Revived / reset for a new round before the explosion: just stop flashing, keep the body.
+        if (!player.IsEliminated.Value)
+        {
+            for (int i = 0; i < body.Count; i++)
+                if (body[i] != null) body[i].SetPropertyBlock(null);
+            onExploded?.Invoke();
+            yield break;
+        }
 
         // Collect colours + bounds before hiding the body.
         var colors = new List<Color>();

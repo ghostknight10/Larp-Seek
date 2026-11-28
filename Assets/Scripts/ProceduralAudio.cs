@@ -95,6 +95,114 @@ public static class ProceduralAudio
         AudioSource.PlayClipAtPoint(clip, position, Mathf.Clamp01(volume));
     }
 
+    // ------------------------------------------------------------------ Beacon charge loop + flashbang
+
+    static AudioClip s_BeaconChargeClip;
+    /// <summary>Seamless 1 s loop: pulsing two-tone synth drone (all partials are whole cycles per second).</summary>
+    public static AudioClip BeaconChargeLoopClip => s_BeaconChargeClip != null ? s_BeaconChargeClip : (s_BeaconChargeClip = CreateBeaconChargeClip());
+
+    static AudioClip CreateBeaconChargeClip()
+    {
+        int n = SampleRate; // exactly 1 second
+        var data = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float a = Mathf.Sign(Mathf.Sin(2f * Mathf.PI * 110f * t)) * 0.22f;        // square bass
+            float b = Mathf.Sin(2f * Mathf.PI * 440f * t) * 0.25f;                     // tone
+            float c = Mathf.Sin(2f * Mathf.PI * 660f * t + Mathf.Sin(2f * Mathf.PI * 4f * t) * 2f) * 0.15f; // shimmer
+            float trem = 0.6f + 0.4f * Mathf.Sin(2f * Mathf.PI * 8f * t);              // 8 Hz pulse
+            float s = (a + b + c) * trem;
+            data[i] = Mathf.Round(s * 24f) / 24f * 0.7f;                                // lo-fi crush
+        }
+        var clip = AudioClip.Create("Procedural_BeaconCharge", n, 1, SampleRate, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    static AudioClip s_FlashbangClip;
+    /// <summary>Flashbang: sharp crack + boom, then a long high-pitched ear-ringing tail (~3.2 s).</summary>
+    public static AudioClip FlashbangClip => s_FlashbangClip != null ? s_FlashbangClip : (s_FlashbangClip = CreateFlashbangClip());
+
+    static AudioClip CreateFlashbangClip()
+    {
+        float duration = 3.2f;
+        int n = (int)(SampleRate * duration);
+        var data = new float[n];
+        var rng = new System.Random(77);
+        float low = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float noise = (float)(rng.NextDouble() * 2.0 - 1.0);
+            low += (noise - low) * 0.08f;
+            float crack = noise * Mathf.Exp(-t * 38f);                     // bright crack
+            float boom = (low * 2.2f + Mathf.Sin(2f * Mathf.PI * 55f * t)) * Mathf.Exp(-t * 6f); // body
+            float ringEnv = Mathf.Clamp01(t * 6f) * Mathf.Exp(-t * 0.9f);
+            float ring = (Mathf.Sin(2f * Mathf.PI * 3900f * t) * 0.6f + Mathf.Sin(2f * Mathf.PI * 4170f * t) * 0.4f) * ringEnv * 0.28f;
+            data[i] = Mathf.Clamp((crack * 0.9f + boom * 0.8f) + ring, -1f, 1f) * 0.9f;
+        }
+        var clip = AudioClip.Create("Procedural_Flashbang", n, 1, SampleRate, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    /// <summary>World-space flashbang bang (others hear it nearby). With <paramref name="victim"/> it plays in
+    /// 2D at full volume - the blinded Seeker hears the ringing in their own ears.</summary>
+    public static void PlayFlashbang(Vector3 position, bool victim)
+    {
+        var clip = FlashbangClip;
+        var go = new GameObject("Flashbang_OneShot");
+        go.transform.position = position;
+        var src = go.AddComponent<AudioSource>();
+        src.clip = clip;
+        src.volume = victim ? 1f : 0.85f;
+        src.spatialBlend = victim ? 0f : 1f;
+        src.rolloffMode = AudioRolloffMode.Linear;
+        src.minDistance = 3f;
+        src.maxDistance = 35f;
+        src.Play();
+        Object.Destroy(go, clip.length + 0.1f);
+    }
+
+    static AudioClip s_ErrorClip;
+    /// <summary>Short retro "nope" double-buzz for refused actions (2D, only the local player hears it).</summary>
+    public static AudioClip ErrorClip => s_ErrorClip != null ? s_ErrorClip : (s_ErrorClip = CreateErrorClip());
+
+    static AudioClip CreateErrorClip()
+    {
+        int n = (int)(SampleRate * 0.28f);
+        var data = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            bool second = t > 0.14f;
+            float lt = second ? t - 0.14f : t;
+            float f = second ? 140f : 180f;
+            float env = Mathf.Clamp01(lt * 200f) * Mathf.Clamp01((0.12f - lt) * 60f);
+            data[i] = Mathf.Sign(Mathf.Sin(2f * Mathf.PI * f * t)) * 0.22f * env;
+        }
+        var clip = AudioClip.Create("Procedural_Error", n, 1, SampleRate, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    static float s_lastErrorTime = -10f;
+
+    public static void PlayErrorBuzz()
+    {
+        if (Time.unscaledTime - s_lastErrorTime < 0.25f) return;
+        s_lastErrorTime = Time.unscaledTime;
+        var clip = ErrorClip;
+        var go = new GameObject("Error_OneShot");
+        var src = go.AddComponent<AudioSource>();
+        src.clip = clip;
+        src.volume = 0.8f;
+        src.spatialBlend = 0f;
+        src.Play();
+        Object.Destroy(go, clip.length + 0.1f);
+    }
+
     static AudioClip s_ScreamClip;
     public static AudioClip ScreamClip => s_ScreamClip != null ? s_ScreamClip : (s_ScreamClip = CreateScreamClip());
 

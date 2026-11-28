@@ -61,8 +61,14 @@ public class NetworkMatchState : NetworkBehaviour
         return float.IsNegativeInfinity(best) ? p : new Vector3(p.x, best + 0.03f, p.z);
     }
 
-    public const string Station1Label = "Lounge Station";
-    public const string Station2Label = "Cafeteria Station";
+    public const string Station1Label = "Beacon A";
+    public const string Station2Label = "Beacon B";
+
+    /// <summary>Beacons jump to new random spots this often (seconds), always far apart.</summary>
+    public float BeaconMoveInterval => Mathf.Max(5f, SetBeaconMove.Value);
+    public const float BeaconMinApart = 35f;
+    float _beaconMoveTimer;
+    public float BeaconMoveRemaining => _beaconMoveTimer;
 
     public NetworkVariable<bool> MatchStarted = new(
         false,
@@ -134,7 +140,7 @@ public class NetworkMatchState : NetworkBehaviour
     // ------------------------------------------------------------------ Host-configurable match settings
     // Written by the host in the lobby, replicated to everyone, remembered in PlayerPrefs on the host.
 
-    public enum Setting { HideTime, SeekerVision, SeekerSpeed, HiderSpeed, MatchLength, SeekerReload }
+    public enum Setting { HideTime, SeekerVision, SeekerSpeed, HiderSpeed, MatchLength, SeekerReload, DisguiseTime, HunterCount, BeaconMove }
 
     public struct SettingSpec
     {
@@ -151,6 +157,9 @@ public class NetworkMatchState : NetworkBehaviour
         new("HIDER SPEED",    0.5f, 1.5f, 0.1f, 1f, "{0:0%}"),
         new("MATCH LENGTH",   2f,  10f, 1f,    5f, "{0:0} MIN"),
         new("SEEKER RELOAD",  1f,  6f,  0.5f,  3f, "{0:0.0}s"),
+        new("DISGUISE TIME",  5f,  60f, 5f,   15f, "{0:0}s"),
+        new("SEEKERS",        1f,  4f,  1f,    1f, "{0:0}"),
+        new("BEACON MOVE",    5f,  60f, 5f,   10f, "{0:0}s"),
     };
 
     public NetworkVariable<float> SetHideTime = new(20f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
@@ -159,6 +168,12 @@ public class NetworkMatchState : NetworkBehaviour
     public NetworkVariable<float> SetHiderSpeed = new(1f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
     public NetworkVariable<float> SetMatchMinutes = new(5f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
     public NetworkVariable<float> SetSeekerReload = new(3f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+    /// <summary>Seconds a Hider may stay disguised as the same kind of prop before reverting to human.</summary>
+    public NetworkVariable<float> SetDisguiseTime = new(15f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+    /// <summary>How many players start as Seekers (the rest are Hiders; at least one Hider is kept).</summary>
+    public NetworkVariable<float> SetHunterCount = new(1f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+    /// <summary>Seconds between beacon relocations.</summary>
+    public NetworkVariable<float> SetBeaconMove = new(10f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
 
     NetworkVariable<float> SettingVar(Setting s) => s switch
     {
@@ -167,6 +182,9 @@ public class NetworkMatchState : NetworkBehaviour
         Setting.SeekerSpeed => SetSeekerSpeed,
         Setting.HiderSpeed => SetHiderSpeed,
         Setting.MatchLength => SetMatchMinutes,
+        Setting.DisguiseTime => SetDisguiseTime,
+        Setting.HunterCount => SetHunterCount,
+        Setting.BeaconMove => SetBeaconMove,
         _ => SetSeekerReload
     };
 
@@ -265,7 +283,9 @@ public class NetworkMatchState : NetworkBehaviour
         Station1Pos.Value = p1;
         Station2Pos.Value = p2;
 
-        // 2. Select initial random hunter
+        _beaconMoveTimer = BeaconMoveInterval;
+
+        // 2. Select the random Seeker(s); everyone is reset and sent back to spawn.
         SelectInitialHunter();
 
         // 3. Reset timers and state
@@ -286,6 +306,22 @@ public class NetworkMatchState : NetworkBehaviour
         if (wasStarted) MatchStartedChanged?.Invoke(true);
     }
 
+    /// <summary>Host: start a fresh round with the same players and settings straight from the end screen.</summary>
+    public void RematchOnHost()
+    {
+        if (!IsServer && NetworkManager.Singleton != null && NetworkManager.Singleton.IsListening) return;
+        foreach (var p in NetworkPlayerController.ActivePlayers) if (p != null) p.ResetForNewMatchServer();
+        StartMatchOnHost();
+    }
+
+    /// <summary>Host: send everyone back to the lobby (to change settings) without disconnecting anyone.</summary>
+    public void ReturnToLobbyOnHost()
+    {
+        if (!IsServer && NetworkManager.Singleton != null && NetworkManager.Singleton.IsListening) return;
+        foreach (var p in NetworkPlayerController.ActivePlayers) if (p != null) p.ResetForNewMatchServer();
+        ResetMatchOnHost();
+    }
+
     public void StartMatchSoloOffline()
     {
         SelectDistantStationPositions(out Vector3 p1, out Vector3 p2);
@@ -302,6 +338,7 @@ public class NetworkMatchState : NetworkBehaviour
         DownedHidersCount.Value = 0;
         MatchOutcome.Value = (int)MatchOutcomeType.InProgress;
         MatchStarted.Value = true;
+        _beaconMoveTimer = BeaconMoveInterval;
 
         UpdateStationVisuals();
         MatchStartedChanged?.Invoke(true);
@@ -324,17 +361,45 @@ public class NetworkMatchState : NetworkBehaviour
         DownedHidersCount.Value = 0;
     }
 
-    /// <summary>Stations are fixed tactical points: Station 1 = Blue Lounge, Station 2 = Cafeteria serving side.</summary>
-    static void SelectDistantStationPositions(out Vector3 p1, out Vector3 p2)
+    /// <summary>Two random open floor spots inside the building, far apart (falls back to the Lounge / Cafeteria).</summary>
+    void SelectDistantStationPositions(out Vector3 p1, out Vector3 p2)
     {
+        if (MapBoundary.PickBeaconPair(Station1Pos.Value, Station2Pos.Value, BeaconMinApart, out p1, out p2))
+        {
+            p1 = SnapToGround(p1);
+            p2 = SnapToGround(p2);
+            return;
+        }
         p1 = SnapToGround(LoungeStationPos);
         p2 = SnapToGround(CafeteriaStationPos);
     }
 
-    /// <summary>Rejects stale positions (e.g. old terrace values serialized in the scene) - only the two fixed spots are valid.</summary>
-    static bool IsValidStationPos(Vector3 p) =>
-        (new Vector2(p.x - LoungeStationPos.x, p.z - LoungeStationPos.z)).sqrMagnitude < 1f ||
-        (new Vector2(p.x - CafeteriaStationPos.x, p.z - CafeteriaStationPos.z)).sqrMagnitude < 1f;
+    void RelocateBeaconsServer()
+    {
+        SelectDistantStationPositions(out Vector3 p1, out Vector3 p2);
+        Station1Pos.Value = p1;
+        Station2Pos.Value = p2;
+        _beaconMoveTimer = BeaconMoveInterval;
+        if (IsSpawned)
+        {
+            BeaconsMovedRpc(p1, p2);
+        }
+        else
+        {
+            // Unnetworked solo: no RPCs possible, just play the cue locally.
+            ProceduralAudio.PlayBeaconHum(p1, 0.6f);
+            ProceduralAudio.PlayBeaconHum(p2, 0.6f);
+            UpdateStationVisuals();
+        }
+    }
+
+    [Rpc(SendTo.ClientsAndHost)]
+    void BeaconsMovedRpc(Vector3 p1, Vector3 p2)
+    {
+        _beaconMoveTimer = BeaconMoveInterval;
+        ProceduralAudio.PlayBeaconHum(p1, 0.6f);
+        ProceduralAudio.PlayBeaconHum(p2, 0.6f);
+    }
 
     /// <summary>Current world position of a station (its placed visual if available, else the fixed spot).</summary>
     public static Vector3 StationWorldPos(int index)
@@ -352,31 +417,49 @@ public class NetworkMatchState : NetworkBehaviour
         var players = NetworkPlayerController.ActivePlayers;
         if (players.Count == 0) return;
 
-        int hunterIdx = UnityEngine.Random.Range(0, players.Count);
-        for (int i = 0; i < players.Count; i++)
+        // Pick N distinct random Seekers; always leave at least one Hider when 2+ players are in.
+        var valid = new List<NetworkPlayerController>();
+        for (int i = 0; i < players.Count; i++) if (players[i] != null) valid.Add(players[i]);
+        int hunters = Mathf.Clamp(Mathf.RoundToInt(SetHunterCount.Value), 1, Mathf.Max(1, valid.Count - 1));
+        for (int i = 0; i < valid.Count; i++)
         {
-            var p = players[i];
-            if (p == null) continue;
-
-            if (i == hunterIdx)
+            int j = UnityEngine.Random.Range(i, valid.Count);
+            (valid[i], valid[j]) = (valid[j], valid[i]);
+        }
+        for (int i = 0; i < valid.Count; i++)
+        {
+            var p = valid[i];
+            p.ResetForNewMatchServer();
+            if (i < hunters)
             {
                 p.SetRole(PlayerRole.Hunter);
-                HunterClientId.Value = p.OwnerClientId;
+                if (i == 0) HunterClientId.Value = p.OwnerClientId;
             }
-            else
-            {
-                p.SetRole(PlayerRole.Hider);
-            }
+            else p.SetRole(PlayerRole.Hider);
         }
     }
 
     void Update()
     {
         // Only host/server or offline solo ticks match rules
-        bool isHostOrSolo = (IsServer && NetworkManager.Singleton != null && NetworkManager.Singleton.IsListening) ||
-                            (NetworkManager.Singleton == null || !NetworkManager.Singleton.IsListening);
+        // "Not listening" only means offline solo while a solo game is actually running - after leaving
+        // a session the scene object keeps its last values and must not keep simulating the match.
+        var session = MultiplayerSessionManager.Instance;
+        bool listening = NetworkManager.Singleton != null && NetworkManager.Singleton.IsListening;
+        bool offlineSolo = !listening && session != null && session.ConnectionMode == SessionConnectionMode.SoloOffline;
+        bool isHostOrSolo = (IsServer && listening) || offlineSolo;
+        if (!listening && !offlineSolo) return;
 
-        if (!isHostOrSolo || !IsMatchActive) return;
+        if (!isHostOrSolo)
+        {
+            // Client-side estimate for the HUD "MOVE IN Ns" readout.
+            if (IsMatchActive && HidePhaseRemaining.Value <= 0f)
+                _beaconMoveTimer = Mathf.Max(0f, _beaconMoveTimer - Time.deltaTime);
+            else
+                _beaconMoveTimer = BeaconMoveInterval;
+            return;
+        }
+        if (!IsMatchActive) return;
 
         float dt = Time.deltaTime;
 
@@ -388,7 +471,12 @@ public class NetworkMatchState : NetworkBehaviour
             return;
         }
 
-        // 1. Tick 5-minute match timer
+        // 0b. Beacons hop to new random spots every 10 s.
+        _beaconMoveTimer -= dt;
+        if (_beaconMoveTimer <= 0f)
+            RelocateBeaconsServer();
+
+        // 1. Tick match timer
         MatchTimeRemaining.Value = Mathf.Max(0f, MatchTimeRemaining.Value - dt);
         if (MatchTimeRemaining.Value <= 0f)
         {
@@ -550,7 +638,7 @@ public class NetworkMatchState : NetworkBehaviour
         }
         _stationVisual1.EnsureVisuals();
         _stationVisual1.displayName = Station1Label;
-        _stationVisual1.transform.position = SnapToGround(IsValidStationPos(Station1Pos.Value) ? Station1Pos.Value : LoungeStationPos);
+        _stationVisual1.transform.position = Station1Pos.Value;
 
         if (_stationVisual2 == null)
         {
@@ -560,7 +648,7 @@ public class NetworkMatchState : NetworkBehaviour
         }
         _stationVisual2.EnsureVisuals();
         _stationVisual2.displayName = Station2Label;
-        _stationVisual2.transform.position = SnapToGround(IsValidStationPos(Station2Pos.Value) ? Station2Pos.Value : CafeteriaStationPos);
+        _stationVisual2.transform.position = Station2Pos.Value;
 
         // Ensure RefrigeratorRevivalStation exists
         if (RefrigeratorRevivalStation.Instance == null)

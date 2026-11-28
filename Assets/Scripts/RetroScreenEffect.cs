@@ -12,6 +12,9 @@ using UnityEngine.InputSystem;
 /// Injected into every game camera at runtime (no renderer-asset edits needed) and runs at the
 /// low internal resolution before URP's Point upscale, so dither cells map 1:1 to the big pixels.
 /// Also forces AntialiasingMode.None / MSAA off on every camera. F7 toggles scanlines.
+///
+/// When a Seeker-vision camera is set, that camera first gets a depth-driven pixelate + fog pass
+/// (see <see cref="SetSeekerVision"/>).
 /// </summary>
 public static class RetroScreenEffect
 {
@@ -25,6 +28,33 @@ public static class RetroScreenEffect
     static readonly int ColorLevelsId = Shader.PropertyToID("_ColorLevels");
     static readonly int DitherId = Shader.PropertyToID("_DitherStrength");
     static readonly int ScanlineId = Shader.PropertyToID("_ScanlineIntensity");
+    static readonly int VisionTexelId = Shader.PropertyToID("_VisionTexel");
+    static readonly int VisionParamsId = Shader.PropertyToID("_VisionParams");
+    static readonly int VisionFogId = Shader.PropertyToID("_VisionFogColor");
+    static readonly int VisionBlockId = Shader.PropertyToID("_VisionMaxBlock");
+    static readonly int SeekerDepthId = Shader.PropertyToID("_SeekerDepth");
+
+    // Seeker vision state
+    static Camera s_VisionCamera;
+    static float s_VisionDistance = 10f;
+    public static readonly Color VisionFogColor = new Color(0.035f, 0.035f, 0.045f);
+
+    /// <summary>Enable the distance pixelation/fog on <paramref name="cam"/> (null disables it).</summary>
+    public static void SetSeekerVision(Camera cam, float distance)
+    {
+        if (s_VisionCamera != null && s_VisionCamera != cam)
+        {
+            var old = s_VisionCamera.GetUniversalAdditionalCameraData();
+            if (old != null) old.requiresDepthTexture = false;
+        }
+        s_VisionCamera = cam;
+        s_VisionDistance = Mathf.Max(2f, distance);
+        if (cam != null)
+        {
+            var data = cam.GetUniversalAdditionalCameraData();
+            if (data != null) data.requiresDepthTexture = true;
+        }
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Init()
@@ -65,6 +95,18 @@ public static class RetroScreenEffect
         s_Material.SetFloat(ScanlineId, ScanlinesEnabled ? ScanlineIntensity : 0f);
         s_Pass.material = s_Material;
 
+        bool vision = s_VisionCamera != null && cam == s_VisionCamera;
+        s_Pass.seekerVision = vision;
+        if (vision)
+        {
+            float d = s_VisionDistance;
+            // Crisp up close, fully chunky at the vision distance, fog swallows everything past ~1.35x.
+            s_Material.SetVector(VisionParamsId, new Vector4(d * 0.3f, d, d * 0.45f, d * 1.35f));
+            s_Material.SetColor(VisionFogId, VisionFogColor);
+            s_Material.SetFloat(VisionBlockId, 10f);
+        }
+        s_Pass.ConfigureInput(vision ? ScriptableRenderPassInput.Depth : ScriptableRenderPassInput.None);
+
         var data = cam.GetUniversalAdditionalCameraData();
         if (data != null && data.scriptableRenderer != null)
             data.scriptableRenderer.EnqueuePass(s_Pass);
@@ -73,6 +115,14 @@ public static class RetroScreenEffect
     class RetroPass : ScriptableRenderPass
     {
         public Material material;
+        public bool seekerVision;
+
+        class VisionData
+        {
+            public TextureHandle source;
+            public TextureHandle depth;
+            public Material material;
+        }
 
         public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
         {
@@ -82,10 +132,33 @@ public static class RetroScreenEffect
 
             TextureHandle source = resources.activeColorTexture;
             TextureDesc desc = renderGraph.GetTextureDesc(source);
-            desc.name = "_LarpSeekRetroColor";
             desc.clearBuffer = false;
-            TextureHandle dest = renderGraph.CreateTexture(desc);
 
+            if (seekerVision && resources.cameraDepthTexture.IsValid())
+            {
+                desc.name = "_LarpSeekSeekerVision";
+                TextureHandle visionOut = renderGraph.CreateTexture(desc);
+                material.SetVector(VisionTexelId, new Vector4(1f / desc.width, 1f / desc.height, desc.width, desc.height));
+
+                using (var builder = renderGraph.AddRasterRenderPass<VisionData>("LarpSeek Seeker Vision", out var pd))
+                {
+                    pd.source = source;
+                    pd.depth = resources.cameraDepthTexture;
+                    pd.material = material;
+                    builder.UseTexture(pd.source);
+                    builder.UseTexture(pd.depth);
+                    builder.SetRenderAttachment(visionOut, 0);
+                    builder.SetRenderFunc((VisionData d, RasterGraphContext ctx) =>
+                    {
+                        d.material.SetTexture(SeekerDepthId, d.depth);
+                        Blitter.BlitTexture(ctx.cmd, d.source, new Vector4(1f, 1f, 0f, 0f), d.material, 1);
+                    });
+                }
+                source = visionOut;
+            }
+
+            desc.name = "_LarpSeekRetroColor";
+            TextureHandle dest = renderGraph.CreateTexture(desc);
             renderGraph.AddBlitPass(new RenderGraphUtils.BlitMaterialParameters(source, dest, material, 0), "LarpSeek Retro Dither");
             resources.cameraColor = dest;
         }

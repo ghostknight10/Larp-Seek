@@ -80,6 +80,55 @@ public class PropMorphController : MonoBehaviour
         else Object.DestroyImmediate(obj);
     }
 
+    bool _seekerTint;
+    static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    static readonly int ColorId = Shader.PropertyToID("_Color");
+
+    /// <summary>Seekers are drawn in red (shirt/arms bright red, legs dark red); Hiders keep their normal look.</summary>
+    public void SetSeekerTint(bool seeker)
+    {
+        EnsureVisualRoot();
+        _seekerTint = seeker;
+        if (_humanAvatar == null) return;
+        var block = new MaterialPropertyBlock();
+        foreach (var r in _humanAvatar.GetComponentsInChildren<Renderer>(true))
+        {
+            if (!seeker || r.gameObject.name == "Head") { r.SetPropertyBlock(null); continue; }
+            bool leg = r.gameObject.name.StartsWith("Leg");
+            Color c = leg ? new Color(0.38f, 0.04f, 0.04f) : new Color(0.92f, 0.10f, 0.08f);
+            block.Clear();
+            block.SetColor(BaseColorId, c);
+            block.SetColor(ColorId, c);
+            r.SetPropertyBlock(block);
+        }
+    }
+
+    public bool IsSeekerTinted => _seekerTint;
+
+    /// <summary>Whether the human body is meant to be shown while not disguised.</summary>
+    public bool HumanAvatarWanted => _showHumanWhenUnmorphed;
+
+    /// <summary>
+    /// Hiders play in third person even as a human (they see their own body); Seekers stay first person.
+    /// Applied whenever the player is not disguised (spawn, revert, disguise timeout).
+    /// </summary>
+    public bool thirdPersonWhenHuman;
+    public const float HumanThirdPersonDistance = 2.9f;
+    public const float HumanThirdPersonHeight = 1.75f;
+    public const float HumanThirdPersonShoulder = 0.65f;
+
+    public void ApplyHumanView()
+    {
+        if (_isMorphed || _roam == null) return;
+        _roam.isThirdPerson = thirdPersonWhenHuman;
+        _roam.thirdPersonShoulder = thirdPersonWhenHuman ? HumanThirdPersonShoulder : 0f;
+        if (thirdPersonWhenHuman)
+        {
+            _roam.thirdPersonDistance = HumanThirdPersonDistance;
+            _roam.thirdPersonHeight = HumanThirdPersonHeight;
+        }
+    }
+
     public void SetHumanAvatarVisible(bool visible)
     {
         _showHumanWhenUnmorphed = visible;
@@ -142,13 +191,22 @@ public class PropMorphController : MonoBehaviour
         if (cam == null) return;
 
         Ray ray = cam.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
-        if (Physics.Raycast(ray, out RaycastHit hit, interactRange + (_isMorphed ? _roam.thirdPersonDistance : 0f), propLayerMask, QueryTriggerInteraction.Ignore))
+        float range = interactRange + (_roam != null && _roam.isThirdPerson ? _roam.thirdPersonDistance : 0f);
+        // In third person the ray starts behind the player and passes through our own capsule first,
+        // so take the nearest hit that isn't us.
+        int n = Physics.RaycastNonAlloc(ray, s_Hits, range, propLayerMask, QueryTriggerInteraction.Ignore);
+        float best = float.MaxValue;
+        Collider bestCol = null;
+        for (int i = 0; i < n; i++)
         {
-            // Ignore self
-            if (hit.transform.IsChildOf(transform)) return;
-            _hoveredProp = hit.collider.GetComponentInParent<PropTarget>();
+            var h = s_Hits[i];
+            if (h.collider == null || h.transform.IsChildOf(transform)) continue;
+            if (h.distance < best) { best = h.distance; bestCol = h.collider; }
         }
+        if (bestCol != null) _hoveredProp = bestCol.GetComponentInParent<PropTarget>();
     }
+
+    static readonly RaycastHit[] s_Hits = new RaycastHit[16];
 
     public void MorphInto(PropTarget target)
     {
@@ -204,7 +262,7 @@ public class PropMorphController : MonoBehaviour
 
         _isMorphed = true;
         _currentMorphName = target.DisplayName;
-        if (_roam != null) _roam.isThirdPerson = true;
+        if (_roam != null) { _roam.isThirdPerson = true; _roam.thirdPersonShoulder = 0f; }
         OnMorphStateUpdated?.Invoke(_isMorphed, _currentMorphName);
     }
 
@@ -224,6 +282,7 @@ public class PropMorphController : MonoBehaviour
         _isMorphed = false;
         _currentMorphName = "Human";
         if (_roam != null) _roam.isThirdPerson = false;
+        ApplyHumanView();
         OnMorphStateUpdated?.Invoke(_isMorphed, _currentMorphName);
     }
 

@@ -103,6 +103,37 @@ public class NetworkPlayerController : NetworkBehaviour
     public float MandatoryWhistleRemaining => _mandatoryWhistleTimer;
     public int DecoyCount => _decoyClones.Count;
 
+    // Disguise timeout: the same kind of prop may only be worn for SetDisguiseTime seconds; then the
+    // Hider reverts to human and that prop kind is on cooldown until they disguise as something else
+    // (or the cooldown runs out).
+    public const float DisguiseKindCooldown = 10f;
+    string _disguiseKind;
+    float _disguiseTimer;
+    string _lockedKind;
+    float _lockedKindTimer;
+    /// <summary>Error shown under the crosshair when a disguise is refused (and how long it stays).</summary>
+    public string MorphErrorText { get; private set; }
+    public float MorphErrorTimer { get; private set; }
+    /// <summary>Seconds left on the "disguise expired" notice after the timer forced a revert.</summary>
+    public float DisguiseExpiredNotice { get; private set; }
+    public float DisguiseRemaining
+    {
+        get
+        {
+            if (!IsMorphed || NetworkMatchState.Instance == null) return -1f;
+            return Mathf.Max(0f, NetworkMatchState.Instance.SetDisguiseTime.Value - _disguiseTimer);
+        }
+    }
+
+    // Pre-match lobby: players stand in the map and may walk around (no morph / abilities).
+    bool _lobbyRoaming;
+    public void SetLobbyRoaming(bool on)
+    {
+        if (_lobbyRoaming == on) return;
+        _lobbyRoaming = on;
+        ApplyInputGate();
+    }
+
     void Awake()
     {
         _roam = GetComponent<FirstPersonRoam>();
@@ -177,6 +208,7 @@ public class NetworkPlayerController : NetworkBehaviour
         PlayerName.OnValueChanged += HandlePlayerNameChanged;
         Role.OnValueChanged += HandleRoleChanged;
         IsEliminated.OnValueChanged += HandleEliminatedChanged;
+        IsBlinded.OnValueChanged += HandleBlindedChanged;
         NetworkMatchState.MatchStartedChanged += HandleMatchStartedChanged;
 
         if (IsOwner)
@@ -196,13 +228,13 @@ public class NetworkPlayerController : NetworkBehaviour
             }
             if (_morph != null)
             {
-                _morph.SetHumanAvatarVisible(false);
+                _morph.SetHumanAvatarVisible(CurrentRole == PlayerRole.Hider);
                 _morph.OnLocalMorphRequested = HandleLocalMorphRequested;
                 _morph.OnLocalRevertRequested = HandleLocalRevertRequested;
             }
 
             _gameplayActive = NetworkMatchState.Instance != null && NetworkMatchState.Instance.MatchStarted.Value;
-            SetLocalCameraActive(_gameplayActive);
+            SetLocalCameraActive(true);
             ApplyInputGate();
             ApplyRoleSpeeds();
         }
@@ -227,6 +259,7 @@ public class NetworkPlayerController : NetworkBehaviour
 
         ApplyMorphIndex(MorphedPropIndex.Value);
         ApplyRoleSpeeds();
+        if (_morph != null) _morph.SetSeekerTint(CurrentRole == PlayerRole.Hunter);
         OnActivePlayersChanged?.Invoke();
     }
 
@@ -236,6 +269,7 @@ public class NetworkPlayerController : NetworkBehaviour
         PlayerName.OnValueChanged -= HandlePlayerNameChanged;
         Role.OnValueChanged -= HandleRoleChanged;
         IsEliminated.OnValueChanged -= HandleEliminatedChanged;
+        IsBlinded.OnValueChanged -= HandleBlindedChanged;
         NetworkMatchState.MatchStartedChanged -= HandleMatchStartedChanged;
 
         if (_morph != null)
@@ -273,6 +307,8 @@ public class NetworkPlayerController : NetworkBehaviour
                 IsBlinded.Value = false;
         }
 
+        UpdateAvatarAndView();
+
         if (!IsLocalControlled) return;
 
         // Solo mode role toggle key (H) - unnetworked solo or the loopback solo host.
@@ -306,6 +342,18 @@ public class NetworkPlayerController : NetworkBehaviour
         if (IsHunterFrozen != _hunterFrozenApplied)
             ApplyInputGate();
 
+        // Never fall out of the world: anyone below the kill height is put back at spawn.
+        if (transform.position.y < MapBoundary.KillY)
+            TeleportLocal(SpawnPointFor(OwnerClientId), Quaternion.Euler(BaseSpawnEuler));
+
+        if (MorphErrorTimer > 0f) MorphErrorTimer -= Time.deltaTime;
+        if (DisguiseExpiredNotice > 0f) DisguiseExpiredNotice -= Time.deltaTime;
+        if (_lockedKindTimer > 0f) _lockedKindTimer -= Time.deltaTime;
+
+        // Downed Hiders can still blow decoy whistles from their spectator camera (no points).
+        if (_gameplayActive && !_isPaused && IsEliminated.Value && CurrentRole == PlayerRole.Hider)
+            HandleGhostWhistle();
+
         if (!_gameplayActive || _isPaused || IsEliminated.Value)
             return;
 
@@ -323,6 +371,34 @@ public class NetworkPlayerController : NetworkBehaviour
         }
     }
 
+    bool _deathFxActive;
+
+    /// <summary>
+    /// Body visibility / camera mode are derived from state every frame instead of being toggled by
+    /// events: a death effect that finished after a quick rematch used to hide a player's body for
+    /// good (a Seeker then showed up as a floating gun).
+    ///  - Everyone else always sees your human body unless you are downed (or disguised).
+    ///  - Hiders see their own body in third person; Seekers play first person.
+    /// </summary>
+    void UpdateAvatarAndView()
+    {
+        if (_morph == null) return;
+        bool hider = CurrentRole == PlayerRole.Hider;
+        bool local = IsLocalControlled;
+        bool body = (!local || hider) && (!IsEliminated.Value || _deathFxActive);
+        if (_morph.HumanAvatarWanted != body) _morph.SetHumanAvatarVisible(body);
+
+        bool thirdPerson = local && hider;
+        if (_morph.thirdPersonWhenHuman != thirdPerson)
+        {
+            _morph.thirdPersonWhenHuman = thirdPerson;
+            _morph.ApplyHumanView();
+        }
+
+        bool seeker = CurrentRole == PlayerRole.Hunter;
+        if (!_deathFxActive && _morph.IsSeekerTinted != seeker) _morph.SetSeekerTint(seeker);
+    }
+
     void ToggleRoleSolo()
     {
         var next = CurrentRole == PlayerRole.Hider ? PlayerRole.Hunter : PlayerRole.Hider;
@@ -334,6 +410,7 @@ public class NetworkPlayerController : NetworkBehaviour
     {
         Role.Value = (int)role;
         ApplyRoleSpeeds();
+        if (_morph != null) _morph.SetSeekerTint(role == PlayerRole.Hunter);
 
         if (role == PlayerRole.Hunter && _morph != null)
         {
@@ -365,9 +442,63 @@ public class NetworkPlayerController : NetworkBehaviour
         }
     }
 
+    void HandleGhostWhistle()
+    {
+        if (_whistleCooldownTimer > 0f) _whistleCooldownTimer -= Time.deltaTime;
+        bool pressed;
+#if ENABLE_INPUT_SYSTEM
+        pressed = Keyboard.current != null && Keyboard.current.fKey.wasPressedThisFrame;
+#else
+        pressed = Input.GetKeyDown(KeyCode.F);
+#endif
+        if (!pressed || _whistleCooldownTimer > 0f || _roam == null || !_roam.IsCursorLocked) return;
+        _whistleCooldownTimer = 5f;
+        Vector3 from = _playerCamera != null ? _playerCamera.transform.position : transform.position;
+        TriggerWhistleAt(from, 0.85f); // fake whistle - deliberately no score
+    }
+
+    void TickDisguiseTimeout(float dt)
+    {
+        string kind = IsMorphed ? CurrentMorphName : null;
+        if (kind != _disguiseKind)
+        {
+            // Whatever we just stopped being can't be picked again straight away (no timer resets
+            // by reverting and re-disguising as the same prop).
+            if (_disguiseKind != null && _disguiseTimer > 0.25f) LockKind(_disguiseKind);
+            _disguiseKind = kind;
+            _disguiseTimer = 0f;
+        }
+        if (kind == null) return;
+        _disguiseTimer += dt;
+        float limit = NetworkMatchState.Instance != null ? NetworkMatchState.Instance.SetDisguiseTime.Value : 15f;
+        if (_disguiseTimer >= limit)
+        {
+            LockKind(kind);
+            _disguiseKind = null;
+            _disguiseTimer = 0f;
+            DisguiseExpiredNotice = 3f;
+            HandleLocalRevertRequested();
+            ProceduralAudio.PlayDecoyPuff(transform.position, 0.6f);
+        }
+    }
+
+    void LockKind(string kind)
+    {
+        _lockedKind = kind;
+        _lockedKindTimer = DisguiseKindCooldown;
+    }
+
+    void ShowMorphError(string text)
+    {
+        MorphErrorText = text;
+        MorphErrorTimer = 2.2f;
+        ProceduralAudio.PlayErrorBuzz();
+    }
+
     void HandleHiderTick()
     {
         float dt = Time.deltaTime;
+        TickDisguiseTimeout(dt);
 
         // 1. Mandatory sound every 30 seconds
         _mandatoryWhistleTimer -= dt;
@@ -612,7 +743,7 @@ public class NetworkPlayerController : NetworkBehaviour
 
         if (_cc != null) _cc.enabled = true;
 
-        SetLocalCameraActive(_gameplayActive);
+        SetLocalCameraActive(true);
         ApplyRoleSpeeds();
         ApplyInputGate();
     }
@@ -686,17 +817,78 @@ public class NetworkPlayerController : NetworkBehaviour
 
     public void ApplyBlind(float duration)
     {
+        bool was = IsBlinded.Value;
         IsBlinded.Value = true;
         BlindTimeRemaining.Value = duration;
-        ProceduralAudio.PlayHit(transform.position);
+        // Networked peers get the flashbang through IsBlinded.OnValueChanged; unnetworked solo plays it here.
+        if (!was && (_isOfflineSolo || !IsSpawned))
+            ProceduralAudio.PlayFlashbang(transform.position + Vector3.up * 1.5f, IsLocalControlled);
     }
 
-    void TriggerWhistle(bool isMandatory)
+    void HandleBlindedChanged(bool prev, bool current)
     {
-        ProceduralAudio.PlayWhistle(transform.position, isMandatory ? 1.0f : 0.85f);
+        if (current && !prev)
+            ProceduralAudio.PlayFlashbang(transform.position + Vector3.up * 1.5f, IsLocalControlled);
+    }
 
+    // ------------------------------------------------------------------ New-match reset
+
+    /// <summary>Server: clear everything from the previous round / lobby and send the owner back to spawn.</summary>
+    public void ResetForNewMatchServer()
+    {
+        IsEliminated.Value = false;
+        IsBlinded.Value = false;
+        BlindTimeRemaining.Value = 0f;
+        MorphedPropIndex.Value = -1;
+        Score.Value = 0;
+        if (_isOfflineSolo || !IsSpawned) ResetLocalForNewMatch();
+        else ResetForNewMatchRpc();
+    }
+
+    [Rpc(SendTo.Owner)]
+    void ResetForNewMatchRpc() => ResetLocalForNewMatch();
+
+    void ResetLocalForNewMatch()
+    {
+        ClearDecoys();
+        _mandatoryWhistleTimer = 30f;
+        _whistleCooldownTimer = 0f;
+        _survivalPointsTimer = 3f;
+        _shootCooldownTimer = 0f;
+        _disguiseKind = null; _disguiseTimer = 0f; _lockedKind = null; _lockedKindTimer = 0f;
+        MorphErrorTimer = 0f; DisguiseExpiredNotice = 0f;
+        _lobbyRoaming = false;
+        _isPaused = false; // rematch straight from the end screen
+        if (_roam != null) { _roam.SetSpectatorFly(false); _roam.SetFreeLook(false); }
+        TeleportLocal(SpawnPointFor(OwnerClientId), Quaternion.Euler(BaseSpawnEuler));
+        ApplyInputGate();
+    }
+
+    static Vector3 SpawnPointFor(ulong clientId)
+    {
+        int slot = (int)(clientId % 8UL);
+        return BaseSpawnPosition + new Vector3(-(slot / 4) * 1.4f, 0f, ((slot % 4) - 1.5f) * 1.35f);
+    }
+
+    /// <summary>Owner-side teleport that also informs the owner-authoritative NetworkTransform (no interpolation smear).</summary>
+    void TeleportLocal(Vector3 pos, Quaternion rot)
+    {
+        if (_cc != null) _cc.enabled = false;
+        var netTransform = GetComponent<Unity.Netcode.Components.NetworkTransform>();
+        if (netTransform != null && IsSpawned && netTransform.CanCommitToTransform)
+            netTransform.Teleport(pos, rot, transform.localScale);
+        else
+            transform.SetPositionAndRotation(pos, rot);
+        if (_cc != null) _cc.enabled = true;
+    }
+
+    void TriggerWhistle(bool isMandatory) => TriggerWhistleAt(transform.position, isMandatory ? 1.0f : 0.85f);
+
+    void TriggerWhistleAt(Vector3 pos, float volume)
+    {
+        ProceduralAudio.PlayWhistle(pos, volume);
         if (!_isOfflineSolo && IsSpawned)
-            BroadcastWhistleRpc(transform.position);
+            BroadcastWhistleRpc(pos);
     }
 
     // NotMe: the whistler already played it locally (avoids a doubled, louder whistle).
@@ -843,7 +1035,6 @@ public class NetworkPlayerController : NetworkBehaviour
     }
 
     public void RequestMorph(PropTarget target) => HandleLocalMorphRequested(target);
-    public void RequestRevert() => HandleLocalRevertRequested();
 
     void PositionAtSpawn(ulong clientId)
     {
@@ -861,7 +1052,7 @@ public class NetworkPlayerController : NetworkBehaviour
         if (!IsOwner) return;
         _gameplayActive = started;
         _isPaused = false;
-        SetLocalCameraActive(started);
+        SetLocalCameraActive(true);
         ApplyInputGate();
         ApplyRoleSpeeds();
     }
@@ -880,7 +1071,8 @@ public class NetworkPlayerController : NetworkBehaviour
     void ApplyInputGate()
     {
         if (!IsLocalControlled) return;
-        bool live = _gameplayActive && !_isPaused;
+        bool lobby = !_gameplayActive && _lobbyRoaming && !_isOfflineSolo;
+        bool live = (_gameplayActive || lobby) && !_isPaused;
         bool downed = IsEliminated.Value;
         bool hunterFrozen = IsHunterFrozen;
         _hunterFrozenApplied = hunterFrozen;
@@ -898,12 +1090,23 @@ public class NetworkPlayerController : NetworkBehaviour
             if (CurrentRole != PlayerRole.Hider && !downed && _roam.IsFreeLook) _roam.SetFreeLook(false);
         }
         if (_morph != null)
-            _morph.inputEnabled = live && !downed && CurrentRole == PlayerRole.Hider;
+            _morph.inputEnabled = _gameplayActive && live && !downed && CurrentRole == PlayerRole.Hider;
     }
 
     void HandleLocalMorphRequested(PropTarget target)
     {
         if (!IsLocalControlled || target == null || CurrentRole != PlayerRole.Hider) return;
+        if (!_gameplayActive) return; // no disguises in the pre-match lobby
+        if (IsMorphed && target.DisplayName == CurrentMorphName)
+        {
+            ShowMorphError($"YOU ARE ALREADY A {target.DisplayName.ToUpperInvariant()} - PICK A DIFFERENT PROP");
+            return;
+        }
+        if (_lockedKindTimer > 0f && target.DisplayName == _lockedKind)
+        {
+            ShowMorphError($"YOU WERE JUST A {_lockedKind.ToUpperInvariant()}! PICK A DIFFERENT PROP ({Mathf.CeilToInt(_lockedKindTimer)}s)");
+            return;
+        }
         if (_isOfflineSolo)
         {
             _morph.MorphInto(target);
@@ -950,6 +1153,7 @@ public class NetworkPlayerController : NetworkBehaviour
     void HandleRoleChanged(int prev, int current)
     {
         ApplyRoleSpeeds();
+        if (_morph != null) _morph.SetSeekerTint((PlayerRole)current == PlayerRole.Hunter);
         ApplyInputGate();
         if ((PlayerRole)current == PlayerRole.Hunter && _morph != null)
         {
@@ -966,14 +1170,17 @@ public class NetworkPlayerController : NetworkBehaviour
         if (current && !prev)
         {
             // Scream, 3 s flash, then pixel explosion; the body stays hidden while downed.
+            _deathFxActive = true;
             DeathFx.Play(this, () =>
             {
-                if (_morph != null && !IsLocalControlled) _morph.SetHumanAvatarVisible(false);
+                // Visibility itself is handled by UpdateAvatarAndView (also when revived mid-effect).
+                _deathFxActive = false;
+                if (_morph != null) _morph.SetSeekerTint(CurrentRole == PlayerRole.Hunter);
             });
         }
         else if (!current && prev)
         {
-            if (_morph != null && !IsLocalControlled) _morph.SetHumanAvatarVisible(true);
+            UpdateAvatarAndView();
         }
 
         OnActivePlayersChanged?.Invoke();

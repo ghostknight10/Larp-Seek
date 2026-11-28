@@ -24,6 +24,8 @@ public class FirstPersonRoam : MonoBehaviour
     public bool isThirdPerson = false;
     public float thirdPersonDistance = 3.2f;
     public float thirdPersonHeight = 1.2f;
+    [Tooltip("Sideways camera offset in third person (over-the-shoulder), so the body doesn't cover the aim point.")]
+    public float thirdPersonShoulder = 0f;
     public Vector3 firstPersonEyeOffset = new Vector3(0f, 1.62f, 0f);
 
     [Header("Control Gates")]
@@ -193,7 +195,7 @@ public class FirstPersonRoam : MonoBehaviour
         {
             Quaternion orbitRot = Quaternion.Euler(_pitch, _freeYaw, 0f);
             Vector3 pivotLocal = new Vector3(0f, thirdPersonHeight, 0f);
-            Vector3 desiredLocalPos = pivotLocal + orbitRot * new Vector3(0f, 0f, -thirdPersonDistance);
+            Vector3 desiredLocalPos = pivotLocal + orbitRot * new Vector3(thirdPersonShoulder, 0f, -thirdPersonDistance);
 
             // Prevent camera from clipping behind walls
             Vector3 worldPivot = transform.TransformPoint(pivotLocal);
@@ -204,7 +206,7 @@ public class FirstPersonRoam : MonoBehaviour
                 if (!hit.transform.IsChildOf(transform))
                 {
                     float safeDist = Mathf.Max(0.4f, hit.distance - 0.15f);
-                    desiredLocalPos = pivotLocal + orbitRot * new Vector3(0f, 0f, -safeDist);
+                    desiredLocalPos = pivotLocal + orbitRot * new Vector3(thirdPersonShoulder * (safeDist / Mathf.Max(0.01f, thirdPersonDistance)), 0f, -safeDist);
                 }
             }
 

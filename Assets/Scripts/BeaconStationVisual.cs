@@ -30,6 +30,7 @@ public class BeaconStationVisual : MonoBehaviour
     Color _activeColor = new Color(1.0f, 0.82f, 0.15f, 0.95f); // Golden Amber
 
     bool _hasHiderInside;
+    AudioSource _chargeAudio;
 
     void Awake()
     {
@@ -226,8 +227,37 @@ public class BeaconStationVisual : MonoBehaviour
         return Vector2.Distance(station2D, player2D) <= captureRadius && Mathf.Abs(playerPos.y - transform.position.y) < 3.5f;
     }
 
+    /// <summary>Looping charge hum while a Hider is capturing (3D, fades in/out).</summary>
+    void UpdateChargeAudio()
+    {
+        if (!Application.isPlaying) return;
+        if (_chargeAudio == null)
+        {
+            var go = new GameObject("Station_ChargeAudio");
+            go.transform.SetParent(transform, false);
+            go.transform.localPosition = new Vector3(0f, 1.2f, 0f);
+            _chargeAudio = go.AddComponent<AudioSource>();
+            _chargeAudio.clip = ProceduralAudio.BeaconChargeLoopClip;
+            _chargeAudio.loop = true;
+            _chargeAudio.playOnAwake = false;
+            _chargeAudio.spatialBlend = 1f;
+            _chargeAudio.rolloffMode = AudioRolloffMode.Linear;
+            _chargeAudio.minDistance = 2f;
+            _chargeAudio.maxDistance = 22f;
+            _chargeAudio.dopplerLevel = 0f;
+            _chargeAudio.volume = 0f;
+        }
+        float target = _hasHiderInside ? 0.55f : 0f;
+        _chargeAudio.volume = Mathf.MoveTowards(_chargeAudio.volume, target, Time.deltaTime * 1.5f);
+        // Pitch creeps up while charging so it sounds like it's powering up.
+        _chargeAudio.pitch = Mathf.MoveTowards(_chargeAudio.pitch, _hasHiderInside ? 1.25f : 1f, Time.deltaTime * 0.08f);
+        if (_chargeAudio.volume > 0.001f) { if (!_chargeAudio.isPlaying) _chargeAudio.Play(); }
+        else if (_chargeAudio.isPlaying) { _chargeAudio.Stop(); _chargeAudio.pitch = 1f; }
+    }
+
     void Update()
     {
+        UpdateChargeAudio();
         if (_baseDisc != null)
         {
             _baseDisc.transform.Rotate(Vector3.up, (_hasHiderInside ? 80f : 25f) * Time.deltaTime);
