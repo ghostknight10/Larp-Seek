@@ -21,6 +21,13 @@ public enum SessionConnectionMode
     LocalLan
 }
 
+/// <summary>Which online service carries the current online session.</summary>
+public enum OnlineBackend
+{
+    EpicOnlineServices,
+    UnityRelay
+}
+
 public struct LobbyPlayerSummary
 {
     public string Name;
@@ -68,6 +75,13 @@ public class MultiplayerSessionManager : MonoBehaviour
     /// <summary>Relay protocol used by the current online session (DTLS or WSS).</summary>
     public RelayProtocol ActiveRelayProtocol { get; private set; } = RelayProtocol.DTLS;
 
+    /// <summary>Online sessions run on Epic Online Services; Unity Relay is only a fallback.</summary>
+    public OnlineBackend ActiveBackend { get; private set; } = OnlineBackend.EpicOnlineServices;
+    string _eosCode;
+    bool _cancelRequested;
+    UnityTransport _utp;
+    EosP2PTransport _eosTransport;
+
     string _cachedLanIp;
     /// <summary>Active local IPv4 of this machine (Wi-Fi / Ethernet) for LAN joining.</summary>
     public string LocalLanIPv4 => string.IsNullOrEmpty(_cachedLanIp) ? (_cachedLanIp = DetectLocalIPv4()) : _cachedLanIp;
@@ -78,6 +92,8 @@ public class MultiplayerSessionManager : MonoBehaviour
     {
         get
         {
+            if (ConnectionMode == SessionConnectionMode.OnlineRelayCode && ActiveBackend == OnlineBackend.EpicOnlineServices)
+                return _eosCode ?? string.Empty;
             if (ConnectionMode == SessionConnectionMode.OnlineRelayCode && ActiveSession != null)
                 return ActiveSession.Code ?? string.Empty;
             if (ConnectionMode == SessionConnectionMode.LocalLan)
@@ -115,6 +131,8 @@ public class MultiplayerSessionManager : MonoBehaviour
 
         NetworkPlayerController.OnActivePlayersChanged += HandleNetworkPlayersChanged;
         NetworkMatchState.MatchStartedChanged += HandleMatchStartedChanged;
+
+        EosService.GetOrCreate();
     }
 
     /// <summary>
@@ -135,12 +153,45 @@ public class MultiplayerSessionManager : MonoBehaviour
     void Update()
     {
         if (!_isBusy) SyncMatchStarted();
+
+        // Lobby: as soon as our player exists we look through its camera (players wait inside the map).
+        bool wantMenuCam = ConnectionMode == SessionConnectionMode.None || NetworkPlayerController.LocalInstance == null;
+        if (menuCamera != null && menuCamera.enabled != wantMenuCam)
+            SetMenuCameraActive(wantMenuCam);
     }
 
     void Start()
     {
         if (NetworkManager.Singleton != null)
             NetworkManager.Singleton.OnClientDisconnectCallback += HandleClientDisconnected;
+        _ = AutoConnectFromCommandLineAsync();
+    }
+
+    /// <summary>Testing helper: "-autojoin CODE" joins a lobby, "-autohost" hosts one, straight from launch.</summary>
+    async Task AutoConnectFromCommandLineAsync()
+    {
+        string[] args = Environment.GetCommandLineArgs();
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "-autohost")
+            {
+                await Task.Delay(1500);
+                await HostOnlineLobbyAsync(LocalPlayerName);
+                return;
+            }
+            if (args[i] == "-autojoin" && i + 1 < args.Length)
+            {
+                await Task.Delay(1500);
+                await JoinOnlineLobbyByCodeAsync(args[i + 1], LocalPlayerName);
+                return;
+            }
+            if (args[i] == "-lanjoin" && i + 1 < args.Length)
+            {
+                await Task.Delay(1500);
+                JoinLanClient(args[i + 1], 0, LocalPlayerName);
+                return;
+            }
+        }
     }
 
     void OnDestroy()
@@ -167,17 +218,35 @@ public class MultiplayerSessionManager : MonoBehaviour
         PlayerPrefs.Save();
     }
 
+    /// <summary>A cancelled attempt may still be unwinding for a moment; let a new attempt wait for it.</summary>
+    async Task WaitForCancelledAttemptAsync()
+    {
+        for (int i = 0; i < 80 && _isBusy && _cancelRequested; i++)
+            await Task.Delay(100);
+    }
+
     public async Task<bool> HostOnlineLobbyAsync(string playerName)
     {
+        await WaitForCancelledAttemptAsync();
         if (_isBusy) return false;
         _isBusy = true;
         SetPlayerName(playerName);
 
+        _cancelRequested = false;
         try
         {
             ConnectingLabel = "HOSTING GAME";
             OnStatusMessage?.Invoke("Hosting game...");
+
+            string eosError = await TryHostEpicAsync();
+            if (eosError == null) return true;
+            ThrowIfCancelled();
+            Debug.LogWarning($"[Multiplayer] Epic Online Services host failed ({eosError}) - falling back to Unity Relay.");
+            OnStatusMessage?.Invoke("Epic Online Services unavailable - trying Unity Relay...");
+
+            UseUnityTransport();
             await EnsureServicesSignedInAsync();
+            ThrowIfCancelled();
 
             Exception lastError = null;
             foreach (RelayProtocol protocol in GetProtocolAttemptOrder())
@@ -204,6 +273,7 @@ public class MultiplayerSessionManager : MonoBehaviour
                         throw new TimeoutException($"Relay host over {protocol} did not start listening in time.");
 
                     ActiveRelayProtocol = protocol;
+                    ActiveBackend = OnlineBackend.UnityRelay;
                     RememberProtocol(protocol);
                     ConnectionMode = SessionConnectionMode.OnlineRelayCode;
                     _inMatch = false;
@@ -212,17 +282,24 @@ public class MultiplayerSessionManager : MonoBehaviour
                     OnSessionUpdated?.Invoke();
                     return true;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!(ex is OperationCanceledException))
                 {
                     lastError = ex;
                     Debug.LogWarning($"[Multiplayer] Host over {protocol} failed: {ex.Message}");
                     await CleanupFailedAttemptAsync();
+                    ThrowIfCancelled();
                     if (IsServicesConfigError(ex)) break; // another protocol won't fix a dashboard/auth problem
                     Debug.Log($"[Multiplayer] {ProtocolLabel(protocol)} failed - retrying with fallback protocol");
                 }
             }
 
-            OnErrorMessage?.Invoke(FormatServicesError(lastError, "Could not host online lobby (DTLS and WebSocket both failed)."));
+            OnErrorMessage?.Invoke(FormatServicesError(lastError, "Could not host online lobby (Epic and Unity Relay both failed)."));
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            await CleanupFailedAttemptAsync();
+            OnStatusMessage?.Invoke("Cancelled.");
             return false;
         }
         catch (Exception ex)
@@ -240,6 +317,7 @@ public class MultiplayerSessionManager : MonoBehaviour
 
     public async Task<bool> JoinOnlineLobbyByCodeAsync(string joinCode, string playerName)
     {
+        await WaitForCancelledAttemptAsync();
         if (_isBusy) return false;
         string normalizedCode = string.IsNullOrWhiteSpace(joinCode) ? string.Empty : joinCode.Trim().ToUpperInvariant();
         if (normalizedCode.Length < 4)
@@ -249,13 +327,25 @@ public class MultiplayerSessionManager : MonoBehaviour
         }
 
         _isBusy = true;
+        _cancelRequested = false;
         SetPlayerName(playerName);
         ConnectingLabel = "JOINING GAME";
         OnStatusMessage?.Invoke($"Joining lobby {normalizedCode}...");
 
         try
         {
+            if (EosService.LooksLikeEosCode(normalizedCode))
+            {
+                string eosError = await TryJoinEpicAsync(normalizedCode);
+                if (eosError == null) return true;
+                ThrowIfCancelled();
+                OnErrorMessage?.Invoke($"Could not join lobby '{normalizedCode}': {eosError}");
+                return false;
+            }
+
+            UseUnityTransport();
             await EnsureServicesSignedInAsync();
+            ThrowIfCancelled();
 
             Exception lastError = null;
             foreach (RelayProtocol protocol in GetProtocolAttemptOrder())
@@ -279,6 +369,7 @@ public class MultiplayerSessionManager : MonoBehaviour
                         throw new TimeoutException($"Relay handshake over {protocol} timed out.");
 
                     ActiveRelayProtocol = protocol;
+                    ActiveBackend = OnlineBackend.UnityRelay;
                     RememberProtocol(protocol);
                     ConnectionMode = SessionConnectionMode.OnlineRelayCode;
                     _inMatch = false;
@@ -288,17 +379,24 @@ public class MultiplayerSessionManager : MonoBehaviour
                     OnSessionUpdated?.Invoke();
                     return true;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!(ex is OperationCanceledException))
                 {
                     lastError = ex;
                     Debug.LogWarning($"[Multiplayer] Join over {protocol} failed: {ex.Message}");
                     await CleanupFailedAttemptAsync();
+                    ThrowIfCancelled();
                     if (IsServicesConfigError(ex) || IsSessionNotFound(ex)) break;
                     Debug.Log($"[Multiplayer] {ProtocolLabel(protocol)} failed - retrying with fallback protocol");
                 }
             }
 
             OnErrorMessage?.Invoke(FormatServicesError(lastError, $"Could not join lobby '{normalizedCode}'."));
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            await CleanupFailedAttemptAsync();
+            OnStatusMessage?.Invoke("Cancelled.");
             return false;
         }
         catch (Exception ex)
@@ -312,6 +410,129 @@ public class MultiplayerSessionManager : MonoBehaviour
         {
             _isBusy = false;
         }
+    }
+
+    // ------------------------------------------------------------------ Epic Online Services
+
+    /// <summary>Hosts over EOS (lobby code + P2P). Returns null on success, else the reason it failed.</summary>
+    async Task<string> TryHostEpicAsync()
+    {
+        var eos = EosService.GetOrCreate();
+        if (!eos.EnsureReady()) return eos.LastError;
+        if (!await eos.EnsureLoggedInAsync(LocalPlayerName)) return eos.LastError;
+        ThrowIfCancelled();
+
+        string code = await eos.CreateLobbyAsync(maxPlayers);
+        ThrowIfCancelled();
+        if (code == null) return eos.LastError;
+
+        UseEpicTransport(null);
+        if (!NetworkManager.Singleton.StartHost())
+        {
+            await eos.DestroyLobbyAsync();
+            UseUnityTransport();
+            return "Could not start the P2P host.";
+        }
+
+        _eosCode = code;
+        ActiveBackend = OnlineBackend.EpicOnlineServices;
+        ConnectionMode = SessionConnectionMode.OnlineRelayCode;
+        _inMatch = false;
+        OnStatusMessage?.Invoke($"Lobby created! Share code: {code}");
+        OnSessionUpdated?.Invoke();
+        return null;
+    }
+
+    /// <summary>Joins an EOS lobby by code. Returns null on success, else the reason it failed.</summary>
+    async Task<string> TryJoinEpicAsync(string code)
+    {
+        var eos = EosService.GetOrCreate();
+        if (!eos.EnsureReady()) return eos.LastError;
+        if (!await eos.EnsureLoggedInAsync(LocalPlayerName)) return eos.LastError;
+        ThrowIfCancelled();
+
+        var host = await eos.FindHostByCodeAsync(code, () => _cancelRequested);
+        ThrowIfCancelled();
+        if (host == null) return eos.LastError;
+
+        // Same-PC testing: this copy is signed in as the host itself -> become a different EOS user.
+        if (host.ToString() == eos.LocalUserId.ToString())
+        {
+            Debug.Log("[EOS] Joining a lobby hosted by this same device id - creating a separate identity.");
+            if (!await eos.RerollIdentityAsync()) return eos.LastError;
+            ThrowIfCancelled();
+        }
+
+        UseEpicTransport(host);
+        if (!NetworkManager.Singleton.StartClient())
+        {
+            UseUnityTransport();
+            return "Could not start the P2P client.";
+        }
+        ConnectionMode = SessionConnectionMode.OnlineRelayCode;
+        ActiveBackend = OnlineBackend.EpicOnlineServices;
+        _eosCode = code;
+        OnSessionUpdated?.Invoke();
+
+        if (!await WaitForNetworkAsync(host: false))
+        {
+            ThrowIfCancelled();
+            await CleanupFailedAttemptAsync();
+            return "The host did not answer (they may have left, or both networks block peer-to-peer).";
+        }
+
+        _inMatch = false;
+        SyncMatchStarted();
+        OnStatusMessage?.Invoke($"Joined lobby {code}!");
+        OnSessionUpdated?.Invoke();
+        return null;
+    }
+
+    void UseEpicTransport(Epic.OnlineServices.ProductUserId host)
+    {
+        var nm = NetworkManager.Singleton;
+        if (_utp == null) _utp = nm.GetComponent<UnityTransport>();
+        if (_eosTransport == null) _eosTransport = nm.GetComponent<EosP2PTransport>() ?? nm.gameObject.AddComponent<EosP2PTransport>();
+        _eosTransport.ServerUserId = host;
+        nm.NetworkConfig.NetworkTransport = _eosTransport;
+    }
+
+    void UseUnityTransport()
+    {
+        var nm = NetworkManager.Singleton;
+        if (nm == null) return;
+        if (_utp == null) _utp = nm.GetComponent<UnityTransport>();
+        if (_utp != null) nm.NetworkConfig.NetworkTransport = _utp;
+    }
+
+    /// <summary>True while EOS reports the peer-to-peer link as interrupted (it reconnects on its own).</summary>
+    public bool IsConnectionUnstable
+    {
+        get
+        {
+            var nm = NetworkManager.Singleton;
+            if (nm == null || !nm.IsListening || ConnectionMode != SessionConnectionMode.OnlineRelayCode) return false;
+            if (!(nm.NetworkConfig.NetworkTransport is EosP2PTransport t)) return false;
+            return EosP2PTransport.IsInterrupted || (!nm.IsServer && nm.IsConnectedClient && t.SecondsSinceServerHeard > 3f);
+        }
+    }
+
+    // ------------------------------------------------------------------ Cancel (loading screen BACK button)
+
+    /// <summary>Aborts a host/join attempt that is still in progress and returns to the main menu.</summary>
+    public void CancelConnecting()
+    {
+        if (_isBusy)
+        {
+            _cancelRequested = true;
+            return;
+        }
+        if (IsConnecting) _ = LeaveSessionToMenuAsync();
+    }
+
+    void ThrowIfCancelled()
+    {
+        if (_cancelRequested) throw new OperationCanceledException();
     }
 
     IEnumerable<RelayProtocol> GetProtocolAttemptOrder()
@@ -337,8 +558,9 @@ public class MultiplayerSessionManager : MonoBehaviour
 
     static string ProtocolLabel(RelayProtocol p) => p == RelayProtocol.WSS ? "WebSocket (wss:443)" : "DTLS/UDP";
 
-    static void ConfigureTransportForProtocol(RelayProtocol protocol)
+    void ConfigureTransportForProtocol(RelayProtocol protocol)
     {
+        UseUnityTransport();
         var transport = NetworkManager.Singleton != null ? NetworkManager.Singleton.GetComponent<UnityTransport>() : null;
         if (transport != null)
             transport.UseWebSockets = protocol == RelayProtocol.WSS;
@@ -360,7 +582,7 @@ public class MultiplayerSessionManager : MonoBehaviour
             {
                 if (host ? (nm.IsListening && nm.IsServer) : nm.IsConnectedClient)
                     return true;
-                if (transportFailed)
+                if (transportFailed || _cancelRequested)
                     return false;
                 // Client transport already gave up (e.g. UDP blocked) -> stop waiting early.
                 if (!host && sw.Elapsed.TotalSeconds > 4.0 && !nm.IsListening && !nm.ShutdownInProgress)
@@ -383,9 +605,9 @@ public class MultiplayerSessionManager : MonoBehaviour
     {
         get
         {
-            if (_isBusy) return true;
+            if (_isBusy) return !_cancelRequested; // BACK pressed: drop the loading screen immediately
             var nm = NetworkManager.Singleton;
-            return ConnectionMode == SessionConnectionMode.LocalLan && nm != null &&
+            return (ConnectionMode == SessionConnectionMode.LocalLan || ConnectionMode == SessionConnectionMode.OnlineRelayCode) && nm != null &&
                    nm.IsClient && !nm.IsServer && !nm.IsConnectedClient;
         }
     }
@@ -400,6 +622,7 @@ public class MultiplayerSessionManager : MonoBehaviour
         if (_isBusy || NetworkManager.Singleton == null) return false;
         SetPlayerName(playerName);
 
+        UseUnityTransport();
         var transport = NetworkManager.Singleton.GetComponent<UnityTransport>();
         if (transport == null)
         {
@@ -441,6 +664,7 @@ public class MultiplayerSessionManager : MonoBehaviour
             targetIp = targetIp.Substring(0, colon);
         }
 
+        UseUnityTransport();
         var transport = NetworkManager.Singleton.GetComponent<UnityTransport>();
         if (transport == null)
         {
@@ -479,6 +703,7 @@ public class MultiplayerSessionManager : MonoBehaviour
         SetPlayerName(playerName);
 
         var nm = NetworkManager.Singleton;
+        UseUnityTransport();
         var transport = nm != null ? nm.GetComponent<UnityTransport>() : null;
         if (nm != null && transport != null && !nm.IsListening)
         {
@@ -713,6 +938,12 @@ public class MultiplayerSessionManager : MonoBehaviour
     async void HandleSessionEndedRemotely()
     {
         if (_isBusy) return;
+        var nm = NetworkManager.Singleton;
+        if (nm != null && nm.IsListening && (nm.IsServer || nm.IsConnectedClient))
+        {
+            Debug.LogWarning("[Multiplayer] Lobby service dropped the session, but the game connection is still alive - staying in.");
+            return;
+        }
         await LeaveSessionToMenuAsync();
         OnErrorMessage?.Invoke("Lobby closed by the host.");
     }
@@ -728,7 +959,8 @@ public class MultiplayerSessionManager : MonoBehaviour
             return;
 
         _inMatch = started;
-        SetMenuCameraActive(!started);
+        // The menu camera only shows when no local player exists (players stand in the map in the lobby).
+        SetMenuCameraActive(NetworkPlayerController.LocalInstance == null);
         if (!started)
         {
             Cursor.lockState = CursorLockMode.None;
@@ -798,7 +1030,11 @@ public class MultiplayerSessionManager : MonoBehaviour
                 transport.UseWebSockets = false;
                 transport.SetConnectionData("127.0.0.1", defaultLanPort);
             }
+            UseUnityTransport();
         }
+
+        if (EosService.Instance != null) await EosService.Instance.DestroyLobbyAsync();
+        _eosCode = null;
 
         if (ConnectionMode != SessionConnectionMode.SoloOffline)
         {

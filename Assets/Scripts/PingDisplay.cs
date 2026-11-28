@@ -44,7 +44,7 @@ public class PingDisplay : MonoBehaviour
         _next = Time.unscaledTime + 0.5f;
 
         var nm = NetworkManager.Singleton;
-        var transport = nm != null ? nm.NetworkConfig.NetworkTransport as UnityTransport : null;
+        var transport = nm != null ? nm.NetworkConfig.NetworkTransport : null;
         if (nm == null || transport == null || !nm.IsListening) { _text.text = ""; return; }
 
         ulong rtt;
