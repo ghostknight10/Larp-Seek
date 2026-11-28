@@ -74,3 +74,23 @@ crashlytics-build.properties
 
 # Plastic SCM
 .plastic/
+
+# ---- Larp Seek ----
+# Local build outputs and archives at the project root (never commit builds)
+/*.zip
+/[Bb]uild*/
+/build v1*
+/FINAL BUILD*/
+/LINUX BUILD*/
+/*.x86_64
+/UnityPlayer.so
+/libdecor*.so*
+*_BurstDebugInformation_DoNotShip/
+
+# Unity crash-recovery scene copies
+/[Aa]ssets/_Recovery/
+/[Aa]ssets/_Recovery.meta
+
+# Epic Online Services client credentials (local only, see Tools/EosSecrets.cs.example)
+/[Aa]ssets/Scripts/Eos/EosSecrets.cs
+/[Aa]ssets/Scripts/Eos/EosSecrets.cs.meta
