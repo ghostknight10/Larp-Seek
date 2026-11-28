@@ -75,6 +75,15 @@ public class NetworkMatchState : NetworkBehaviour
         NetworkVariableReadPermission.Everyone,
         NetworkVariableWritePermission.Server);
 
+    /// <summary>
+    /// Seed for PropRandomizer (which props are removed this match to open hiding spots). Chosen by
+    /// the host at match start so every player removes exactly the same props; 0 = lobby, all props.
+    /// </summary>
+    public NetworkVariable<int> PropLayoutSeed = new(
+        0,
+        NetworkVariableReadPermission.Everyone,
+        NetworkVariableWritePermission.Server);
+
     public NetworkVariable<float> MatchTimeRemaining = new(
         MatchDurationSeconds,
         NetworkVariableReadPermission.Everyone,
@@ -245,6 +254,7 @@ public class NetworkMatchState : NetworkBehaviour
         MatchOutcome.OnValueChanged += HandleOutcomeChanged;
         Station1Pos.OnValueChanged += HandleStationPosChanged;
         Station2Pos.OnValueChanged += HandleStationPosChanged;
+        PropLayoutSeed.OnValueChanged += HandlePropLayoutSeedChanged;
 
         if (IsServer)
         {
@@ -261,6 +271,7 @@ public class NetworkMatchState : NetworkBehaviour
         }
 
         UpdateStationVisuals();
+        ApplyPropLayout();
         MatchStartedChanged?.Invoke(MatchStarted.Value);
     }
 
@@ -270,7 +281,40 @@ public class NetworkMatchState : NetworkBehaviour
         MatchOutcome.OnValueChanged -= HandleOutcomeChanged;
         Station1Pos.OnValueChanged -= HandleStationPosChanged;
         Station2Pos.OnValueChanged -= HandleStationPosChanged;
+        PropLayoutSeed.OnValueChanged -= HandlePropLayoutSeedChanged;
+        ShowAllProps();
         MatchStartedChanged?.Invoke(false);
+    }
+
+    // ------------------------------------------------------------------ Shared prop layout (PropRandomizer)
+
+    PropRandomizer _propRandomizer;
+    int _appliedPropSeed;
+
+    PropRandomizer Randomizer =>
+        _propRandomizer != null ? _propRandomizer
+        : (_propRandomizer = FindAnyObjectByType<PropRandomizer>(FindObjectsInactive.Include));
+
+    static int NewPropSeed() => UnityEngine.Random.Range(1, int.MaxValue);
+
+    void HandlePropLayoutSeedChanged(int prev, int current) => ApplyPropLayout();
+
+    /// <summary>Every peer: hide this match's props (same seed everywhere) or show them all in the lobby.</summary>
+    void ApplyPropLayout()
+    {
+        int seed = MatchStarted.Value ? PropLayoutSeed.Value : 0;
+        if (seed == _appliedPropSeed) return;
+        var r = Randomizer;
+        if (r == null) return;
+        _appliedPropSeed = seed;
+        if (seed == 0) r.ShowAll();
+        else r.ApplyRandomMissing(seed);
+    }
+
+    void ShowAllProps()
+    {
+        _appliedPropSeed = 0;
+        if (Randomizer != null) Randomizer.ShowAll();
     }
 
     public void StartMatchOnHost()
@@ -298,10 +342,12 @@ public class NetworkMatchState : NetworkBehaviour
         Station2Capturing.Value = false;
         DownedHidersCount.Value = 0;
         MatchOutcome.Value = (int)MatchOutcomeType.InProgress;
+        PropLayoutSeed.Value = NewPropSeed();
         bool wasStarted = MatchStarted.Value;
         MatchStarted.Value = true;
 
         UpdateStationVisuals();
+        ApplyPropLayout();
         // Value didn't change -> OnValueChanged won't fire; raise the start locally so the host moves on.
         if (wasStarted) MatchStartedChanged?.Invoke(true);
     }
@@ -337,10 +383,12 @@ public class NetworkMatchState : NetworkBehaviour
         Station2Capturing.Value = false;
         DownedHidersCount.Value = 0;
         MatchOutcome.Value = (int)MatchOutcomeType.InProgress;
+        PropLayoutSeed.Value = NewPropSeed();
         MatchStarted.Value = true;
         _beaconMoveTimer = BeaconMoveInterval;
 
         UpdateStationVisuals();
+        ApplyPropLayout();
         MatchStartedChanged?.Invoke(true);
     }
 
@@ -350,6 +398,8 @@ public class NetworkMatchState : NetworkBehaviour
             return;
 
         MatchStarted.Value = false;
+        PropLayoutSeed.Value = 0;
+        ApplyPropLayout();
         MatchOutcome.Value = (int)MatchOutcomeType.InProgress;
         MatchTimeRemaining.Value = MatchLengthSeconds;
         HidePhaseRemaining.Value = SetHideTime.Value;
@@ -662,6 +712,7 @@ public class NetworkMatchState : NetworkBehaviour
     void HandleMatchStartedChanged(bool prev, bool current)
     {
         UpdateStationVisuals();
+        ApplyPropLayout();
         MatchStartedChanged?.Invoke(current);
     }
 

@@ -38,7 +38,7 @@ public class PropRegistry : MonoBehaviour
         _props.Clear();
         _propToIndex.Clear();
 
-        var found = FindObjectsByType<PropTarget>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        var found = FindObjectsByType<PropTarget>(FindObjectsInactive.Include, FindObjectsSortMode.None);
         var entries = new List<(string key, PropTarget target)>(found.Length);
         for (int i = 0; i < found.Length; i++)
         {

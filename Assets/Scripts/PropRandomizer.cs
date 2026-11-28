@@ -27,8 +27,19 @@ public class PropRandomizer : MonoBehaviour
 
     void Start()
     {
+        // In the game scene NetworkMatchState drives this with a host-chosen seed at match start, so
+        // all players remove the same props. Only scenes without a match state randomise on their own.
+        if (FindAnyObjectByType<NetworkMatchState>(FindObjectsInactive.Include) != null) return;
         int activeSeed = useFixedSeed ? seed : System.Environment.TickCount;
         ApplyRandomMissing(activeSeed);
+    }
+
+    /// <summary>Re-activates every prop (lobby / between matches).</summary>
+    public void ShowAll()
+    {
+        foreach (var pt in GetComponentsInChildren<PropTarget>(true))
+            if (pt != null && !pt.gameObject.activeSelf) pt.gameObject.SetActive(true);
+        _removedCount = 0;
     }
 
     public void ApplyRandomMissing(int roundSeed)
