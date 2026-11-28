@@ -11,7 +11,7 @@ using UnityEngine.InputSystem;
 /// Controls all uGUI screens for Larp-Seek: Main Menu, Join Code modal, LAN modal,
 /// Controls modal, Lobby Room, in-match HUD (with 5-minute timer & beacon progress), and Pause Menu.
 /// </summary>
-public class MultiplayerMenuUI : MonoBehaviour
+public partial class MultiplayerMenuUI : MonoBehaviour
 {
     public static MultiplayerMenuUI Instance { get; private set; }
 
@@ -142,6 +142,7 @@ public class MultiplayerMenuUI : MonoBehaviour
         FitAllTexts();
         RefreshView();
         SetupGraphicsButtons();
+        SetupTutorialButton();
     }
 
     void OnDestroy()
@@ -170,6 +171,11 @@ public class MultiplayerMenuUI : MonoBehaviour
         UpdateLoadingOverlay(sessionMgr);
         UpdateVoiceOverlay(sessionMgr);
         UpdatePingAndSettings(sessionMgr);
+        UpdateRosterOverlay(sessionMgr);
+        UpdateLobbyRoam(sessionMgr);
+        UpdateMorphErrorToast(sessionMgr);
+        UpdateConnectionWarning(sessionMgr);
+        UpdateTutorial(sessionMgr);
         if (sessionMgr != null && sessionMgr.IsInMatch)
         {
             UpdateHudValues();
@@ -453,7 +459,9 @@ public class MultiplayerMenuUI : MonoBehaviour
     {
         if (lobbyModeText != null)
         {
-            if (sessionMgr.ConnectionMode == SessionConnectionMode.OnlineRelayCode)
+            if (sessionMgr.ConnectionMode == SessionConnectionMode.OnlineRelayCode && sessionMgr.ActiveBackend == OnlineBackend.EpicOnlineServices)
+                lobbyModeText.text = "ONLINE LOBBY // EPIC ONLINE SERVICES";
+            else if (sessionMgr.ConnectionMode == SessionConnectionMode.OnlineRelayCode)
                 lobbyModeText.text = sessionMgr.ActiveRelayProtocol == Unity.Services.Multiplayer.RelayProtocol.WSS
                     ? "ONLINE LOBBY // RELAY (WSS:443)"
                     : "ONLINE LOBBY // RELAY (DTLS)";
@@ -540,9 +548,11 @@ public class MultiplayerMenuUI : MonoBehaviour
             {
                 string s1 = matchState.Station1Capturing.Value ? "<color=#FFD126>CAPTURING</color>" : "<color=#9FB4CC>IDLE</color>";
                 string s2 = matchState.Station2Capturing.Value ? "<color=#FFD126>CAPTURING</color>" : "<color=#9FB4CC>IDLE</color>";
+                string move = matchState.IsMatchActive && !matchState.IsHidePhase
+                    ? $"   <color=#9FB4CC>MOVE IN {Mathf.CeilToInt(Mathf.Max(0f, matchState.BeaconMoveRemaining))}s</color>" : "";
                 hudBeaconProgressText.text =
                     $"<size=150%><b>BEACON {beaconTime:00.0}s</b></size> <color=#9FB4CC>/ {targetTime:F0}s</color>\n" +
-                    $"<size=85%>LOUNGE: {s1}   CAFETERIA: {s2}</size>";
+                    $"<size=85%>A: {s1}   B: {s2}{move}</size>";
             }
             if (hudBeaconProgressBar != null)
             {
@@ -557,6 +567,8 @@ public class MultiplayerMenuUI : MonoBehaviour
                 {
                     hudMatchOverPanel.SetActive(true);
                     EnsureMatchOverMenuButton();
+                    EnsureRematchButtons();
+                    BuildScoreboard();
                     _isPaused = false;
                     SetActivePanel(pausePanel, false);
                     // Free the cursor so the Back To Menu button can be clicked.
@@ -567,11 +579,13 @@ public class MultiplayerMenuUI : MonoBehaviour
                 }
                 if (hudMatchOverTitleText != null)
                 {
-                    hudMatchOverTitleText.text = outcome == MatchOutcomeType.HidersWin ? "HIDERS WIN!" : "HUNTER WINS!";
-                    hudMatchOverTitleText.color = outcome == MatchOutcomeType.HidersWin
-                        ? new Color(0.2f, 1.0f, 0.4f)
-                        : new Color(1.0f, 0.35f, 0.35f);
+                    var me = NetworkPlayerController.LocalInstance;
+                    bool hidersWon = outcome == MatchOutcomeType.HidersWin;
+                    bool iWon = me != null && ((me.CurrentRole == PlayerRole.Hider) == hidersWon);
+                    hudMatchOverTitleText.text = (hidersWon ? "HIDERS WIN!" : "SEEKERS WIN!") + (me != null ? (iWon ? "  YOU WON" : "  YOU LOST") : "");
+                    hudMatchOverTitleText.color = iWon ? new Color(0.2f, 1.0f, 0.4f) : new Color(1.0f, 0.35f, 0.35f);
                 }
+                UpdateRematchButtons();
                 if (hudMatchOverSubtitleText != null)
                 {
                     hudMatchOverSubtitleText.text = outcome == MatchOutcomeType.HidersWin
@@ -581,7 +595,13 @@ public class MultiplayerMenuUI : MonoBehaviour
             }
             else
             {
-                if (hudMatchOverPanel != null) hudMatchOverPanel.SetActive(false);
+                if (hudMatchOverPanel != null && hudMatchOverPanel.activeSelf)
+                {
+                    // Rematch started: close the end screen and hand control back to the player.
+                    hudMatchOverPanel.SetActive(false);
+                    if (NetworkPlayerController.LocalInstance != null)
+                        NetworkPlayerController.LocalInstance.SetPaused(false);
+                }
             }
         }
 
@@ -616,7 +636,13 @@ public class MultiplayerMenuUI : MonoBehaviour
                         : $"{localPlayer.WhistleCooldownRemaining:F1}s";
                     string mandatoryStatus = $"{localPlayer.MandatoryWhistleRemaining:F0}s";
                     int decoys = localPlayer.DecoyCount;
-                    hudAbilitiesText.text = $"[F] Whistle: {whistleStatus} | Mandatory Whistle: {mandatoryStatus}\n[RMB] Decoys: {decoys}/2 | Jump on Hunter head to blind 5s!";
+                    float dLeft = localPlayer.DisguiseRemaining;
+                    string disguise = dLeft >= 0f
+                        ? $" | Disguise: <color={(dLeft < 4f ? "#FF6A4A" : "#FFD126")}>{dLeft:0}s</color>" : "";
+                    if (localPlayer.IsEliminated.Value)
+                        hudAbilitiesText.text = $"[F] Fake whistle (no points): {(localPlayer.WhistleCooldownRemaining <= 0f ? "READY" : $"{localPlayer.WhistleCooldownRemaining:F1}s")}\nFool the Seeker from your spectator camera!";
+                    else
+                        hudAbilitiesText.text = $"[F] Whistle: {whistleStatus} | Mandatory: {mandatoryStatus}{disguise}\n[RMB] Decoys: {decoys}/2 | Jump on Seeker head to blind 5s!";
                 }
             }
 
@@ -644,11 +670,13 @@ public class MultiplayerMenuUI : MonoBehaviour
             }
             else if (localPlayer.IsEliminated.Value)
             {
-                const string flyHint = "\n<size=75%><color=#9FD8FF>SPECTATING: WASD FLY  SPACE/CTRL UP/DOWN  SHIFT FAST</color></size>";
+                const string flyHint = "\n<size=75%><color=#9FD8FF>SPECTATING: WASD FLY  SPACE/CTRL UP/DOWN  SHIFT FAST  [F] FAKE WHISTLE</color></size>";
                 SetBanner((matchState != null && matchState.ReviveProgress.Value > 0f
                     ? $"YOU ARE DOWNED - REVIVE IN PROGRESS {matchState.ReviveProgress.Value:F0}s / 20s"
                     : "YOU ARE DOWNED - TEAMMATES CAN REVIVE YOU AT THE TUCK SHOP FRIDGE") + flyHint, new Color(1.0f, 0.35f, 0.35f));
             }
+            else if (!isHunter && !localPlayer.IsMorphed && localPlayer.DisguiseExpiredNotice > 0f)
+                SetBanner("DISGUISE EXPIRED - DISGUISE AS A DIFFERENT PROP!", new Color(1.0f, 0.6f, 0.3f));
             else if (!isHunter && localPlayer.IsSpectating)
                 SetBanner("SPECTATE MODE - LOOK AROUND FREELY   [E] EXIT", new Color(0.6f, 0.85f, 1.0f));
             else if (!isHunter && localPlayer.SpectateDeniedTimer > 0f)
@@ -1235,6 +1263,23 @@ public class MultiplayerMenuUI : MonoBehaviour
         _loadingText.alignment = TextAlignmentOptions.Center;
         _loadingText.color = Color.white;
         _loadingText.raycastTarget = false;
+
+        crt.sizeDelta = new Vector2(620f, 300f);
+        _spinner.anchoredPosition = new Vector2(0f, 62f);
+        trt.anchoredPosition = new Vector2(0f, 92f);
+        var back = CreateRuntimeButton(crt, "LoadingBackButton", "< BACK", new Vector2(240f, 56f));
+        var brt = (RectTransform)back.transform;
+        brt.anchorMin = brt.anchorMax = brt.pivot = new Vector2(0.5f, 0f);
+        brt.anchoredPosition = new Vector2(0f, 22f);
+        AddClick(back, OnLoadingBackClicked);
+    }
+
+    void OnLoadingBackClicked()
+    {
+        var mgr = MultiplayerSessionManager.Instance;
+        if (mgr == null) return;
+        if (_loadingText != null) _loadingText.text = "CANCELLING...";
+        mgr.CancelConnecting();
     }
 
     static Sprite CreateSpinnerSprite()
@@ -1335,6 +1380,8 @@ public class MultiplayerMenuUI : MonoBehaviour
         _spkText = MakeLabel(rt, "SpeakerText", new Vector2(68f, -66f));
         _talkText = MakeLabel(rt, "TalkText", new Vector2(18f, -118f));
         ((RectTransform)_talkText.transform).sizeDelta = new Vector2(344f, 44f);
+        // Long "who is talking" lists must not spill out of the card onto the roster below it.
+        _talkText.overflowMode = TextOverflowModes.Truncate;
     }
 
     UnityEngine.UI.Image MakeIcon(RectTransform parent, string name, Sprite sprite, Vector2 pos)
